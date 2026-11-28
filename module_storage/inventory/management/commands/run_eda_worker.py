@@ -45,7 +45,7 @@ def process_storage_event(payload:dict, redis_client, channel) -> str:
 
             return "RESERVED_PUBLISHED"
 
-        elif event_type == "CompensateStock":
+        if event_type == "CompensateStock":
             compensate_stock_sage(order_id=order_uuid)
             
             redis_client.setex(event_id, 600, "completed")
