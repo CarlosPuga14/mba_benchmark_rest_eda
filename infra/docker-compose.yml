@@ -1,30 +1,30 @@
-version: '3.8'
-
 services:
-  # ------------------------------------------------------------------------
-  # EVENT BUS AND CACHE (shred through event bus)
-  # ------------------------------------------------------------------------
-  rabbitmq:
+  # ==========================================
+  # 1. INFRAESTRUTURA BASE (BROKER, CACHE, DBS)
+  # ==========================================
+  broker-rabbitmq:
     image: rabbitmq:3-management-alpine
-    container_name: broker-rabbitmq 
+    container_name: broker-rabbitmq
     ports:
-      - "5672:5672" # AMQP (Python Communication)
-      - "15672:15672" # Web Painel (user: guest / pass: guest)
+      - "5672:5672"
+      - "15672:15672"
     networks:
-      - net_events
-    
-  redis:
+      - net_eventos
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  idempotency-cache:
     image: redis:7-alpine
     container_name: idempotency-cache
     ports:
       - "6379:6379"
     networks:
-      - net_events
+      - net_eventos
 
-  # ------------------------------------------------------------------------
-  # ISOLATED DATABASES (Database-per-Service)
-  # ------------------------------------------------------------------------
-  db_checkout:
+  postgres-checkout:
     image: postgres:16-alpine
     container_name: postgres-checkout
     environment:
@@ -36,7 +36,7 @@ services:
     networks:
       - net_checkout
 
-  db_storage:
+  postgres-storage:
     image: postgres:16-alpine
     container_name: postgres-storage
     environment:
@@ -47,10 +47,10 @@ services:
       - "5433:5432"
     networks:
       - net_storage
-      
-  db_payment:
+
+  postgres-db_payment:
     image: postgres:16-alpine
-    container_name: postgres-payment
+    container_name: postgres-db_payment
     environment:
       POSTGRES_DB: db_payment
       POSTGRES_USER: user_payment
@@ -60,15 +60,176 @@ services:
     networks:
       - net_payment
 
-  # ------------------------------------------------------------------------
-  # ISOLATED VIRTUAL NETS (Ensure that there is no cross access)
-  # ------------------------------------------------------------------------
+  # ==========================================
+  # 2. MICROSSERVIÇOS - CAMADA SÍNCRONA (REST)
+  # ==========================================
+  service-storage-rest:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    container_name: service-storage-rest
+    working_dir: /app/module_storage
+    command: sh -c "python manage.py migrate && python manage.py runserver 0.0.0.0:8001"
+    ports:
+      - "8001:8001"
+    environment:
+      DB_HOST: postgres-storage
+      DB_PORT: "5432"
+    depends_on:
+      - postgres-storage
+    networks:
+      - net_storage
+      - net_checkout
+
+  service-payment-rest:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    container_name: service-payment-rest
+    working_dir: /app/module_payment
+    command: sh -c "python manage.py migrate && python manage.py runserver 0.0.0.0:8002"
+    ports:
+      - "8002:8002"
+    environment:
+      DB_HOST: postgres-db_payment
+      DB_PORT: "5432"
+    depends_on:
+      - postgres-db_payment
+    networks:
+      - net_payment
+      - net_checkout
+
+  service-notification-rest:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    container_name: service-notification-rest
+    working_dir: /app/module_notification
+    command: sh -c "python manage.py migrate && python manage.py runserver 0.0.0.0:8003"
+    ports:
+      - "8003:8003"
+    networks:
+      - net_checkout
+
+  gateway-checkout-rest:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    container_name: gateway-checkout-rest
+    working_dir: /app/gateway_checkout
+    command: sh -c "python manage.py migrate && python manage.py runserver 0.0.0.0:8000"
+    ports:
+      - "8000:8000"
+    environment:
+      DB_HOST: postgres-checkout
+      DB_PORT: "5432"
+      RABBITMQ_HOST: broker-rabbitmq
+      STORAGE_REST_URL: http://service-storage-rest:8001/api/storage/reserve
+      PAYMENT_REST_URL: http://service-payment-rest:8002/api/payment/pay
+      NOTIFICATION_REST_URL: http://service-notification-rest:8003/api/notification/send
+    depends_on:
+      broker-rabbitmq:
+        condition: service_healthy
+      postgres-checkout:
+        condition: service_started
+    networks:
+      - net_checkout
+      - net_eventos
+
+  # ==========================================
+  # 3. MICROSSERVIÇOS - WORKERS ASSÍNCRONOS (EDA)
+  # ==========================================
+  worker-storage-eda:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    container_name: worker-storage-eda
+    working_dir: /app/module_storage
+    command: python manage.py run_eda_worker
+    environment:
+      DB_HOST: postgres-storage
+      DB_PORT: "5432"
+      RABBITMQ_HOST: broker-rabbitmq
+      REDIS_HOST: idempotency-cache
+    depends_on:
+      broker-rabbitmq:
+        condition: service_healthy
+      idempotency-cache:
+        condition: service_started
+      service-storage-rest:
+        condition: service_started
+    networks:
+      - net_storage
+      - net_eventos
+
+  worker-payment-eda:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    container_name: worker-payment-eda
+    working_dir: /app/module_payment
+    command: python manage.py run_eda_worker
+    environment:
+      DB_HOST: postgres-db_payment
+      DB_PORT: "5432"
+      RABBITMQ_HOST: broker-rabbitmq
+      REDIS_HOST: idempotency-cache
+    depends_on:
+      broker-rabbitmq:
+        condition: service_healthy
+      idempotency-cache:
+        condition: service_started
+      service-payment-rest:
+        condition: service_started
+    networks:
+      - net_payment
+      - net_eventos
+
+  worker-notification-eda:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    container_name: worker-notification-eda
+    working_dir: /app/module_notification
+    command: python manage.py run_eda_worker
+    environment:
+      RABBITMQ_HOST: broker-rabbitmq
+      REDIS_HOST: idempotency-cache
+    depends_on:
+      broker-rabbitmq:
+        condition: service_healthy
+      idempotency-cache:
+        condition: service_started
+      service-notification-rest:
+        condition: service_started
+    networks:
+      - net_eventos
+
+  worker-checkout-eda:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    container_name: worker-checkout-eda
+    working_dir: /app/gateway_checkout
+    command: python manage.py run_eda_worker
+    environment:
+      DB_HOST: postgres-checkout
+      DB_PORT: "5432"
+      RABBITMQ_HOST: broker-rabbitmq
+      REDIS_HOST: idempotency-cache
+    depends_on:
+      broker-rabbitmq:
+        condition: service_healthy
+      idempotency-cache:
+        condition: service_started
+      gateway-checkout-rest:
+        condition: service_started
+    networks:
+      - net_checkout
+      - net_eventos
+
 networks:
   net_checkout:
-    driver: bridge
   net_storage:
-    driver: bridge
   net_payment:
-    driver: bridge
-  net_events:
-    driver: bridge
+  net_eventos:

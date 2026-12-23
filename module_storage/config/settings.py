@@ -9,7 +9,7 @@ https://docs.djangoproject.com/en/5.1/topics/settings/
 For the full list of settings and their values, see
 https://docs.djangoproject.com/en/5.1/ref/settings/
 """
-
+import os
 from pathlib import Path
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
@@ -25,7 +25,7 @@ SECRET_KEY = 'django-insecure-hi=(@n%9+&jgx^-0ss+g!l+82jgw(kb$bldw280w*qucb8p#0g
 # SECURITY WARNING: don't run with debug turned on in production!
 DEBUG = True
 
-ALLOWED_HOSTS = []
+ALLOWED_HOSTS = ["*"]
 
 
 # Application definition
@@ -76,11 +76,11 @@ WSGI_APPLICATION = 'config.wsgi.application'
 DATABASES = {
     'default': {
         'ENGINE': 'django.db.backends.postgresql',
-        'NAME': 'db_storage',
-        'USER': 'user_storage',
-        'PASSWORD': 'pass_storage',
-        'HOST': '127.0.0.1',
-        'PORT': '5433' # postgres-storage container isolated port 
+        'NAME': os.getenv("DB_NAME", 'db_storage'),
+        'USER': os.getenv("DB_USER", 'user_storage'),
+        'PASSWORD': os.getenv("DB_PASSWORD", 'pass_storage'),
+        'HOST': os.getenv("DB_HOST", '127.0.0.1'),
+        'PORT': os.getenv("DB_NAME", '5433') # postgres-storage container isolated port 
     }
 }
 

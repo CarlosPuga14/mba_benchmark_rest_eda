@@ -1,3 +1,4 @@
+import os
 import json 
 import uuid 
 import pika 
@@ -6,6 +7,9 @@ import redis
 from django.core.management.base import BaseCommand
 from alerts.models import NotificationLog
 from alerts.services import dispatch_notification
+
+REDIS_HOST = os.getenv("REDIS_HOST", "127.0.0.1")
+RABBITMQ_HOST = os.getenv("RABBITMQ_HOST", "127.0.0.1")
 
 def process_notification_event(payload:dict, redis_client) -> str:
     """
@@ -54,8 +58,8 @@ class Command(BaseCommand):
     help = "Starts the Notification module's EDA worker (RabbitMQ + Redis)"
 
     def handle(self, *args, **kwargs):
-        redis_client = redis.Redis(host="127.0.0.1", port="6379", db=0, decode_responses=True)
-        connection = pika.BlockingConnection(pika.ConnectionParameters(host="127.0.0.1", port=5672))
+        redis_client = redis.Redis(host=REDIS_HOST, port="6379", db=0, decode_responses=True)
+        connection = pika.BlockingConnection(pika.ConnectionParameters(host=RABBITMQ_HOST, port=5672))
         channel = connection.channel()
 
         channel.exchange_declare(exchange="ecommerce_events", exchange_type="fanout", durable=True)

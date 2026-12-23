@@ -1,3 +1,4 @@
+import os
 import json 
 import uuid
 from decimal import Decimal
@@ -6,9 +7,9 @@ import requests
 from django.db import transaction
 from .models import Order
 
-STORAGE_REST_URL = "http://127.0.0"
-PAYMENT_REST_URL = "http://127.0.0"
-NOTIFICATION_REST_URL = "http://127.0.0"
+STORAGE_REST_URL = os.getenv("STORAGE_REST_URL", "http://127.0.0")
+PAYMENT_REST_URL = os.getenv("PAYMENT_REST_URL", "http://127.0.0")
+NOTIFICATION_REST_URL = os.getenv("NOTIFICATION_REST_URL", "http://127.0.0")
 REST_TIMEOUT_SECONDS = 2.0
 
 

@@ -1,3 +1,4 @@
+import os
 import json
 import uuid
 import pika
@@ -6,6 +7,8 @@ from django.core.management.base import BaseCommand
 from orders.models import Order
 from orders.services import update_order_saga_status
 
+REDIS_HOST = os.getenv("REDIS_HOST", "127.0.0.1")
+RABBITMQ_HOST = os.getenv("RABBITMQ_HOST", "127.0.0.1")
 
 def process_checkout_saga_event(payload:dict, redis_client) -> str:
     """
@@ -69,8 +72,8 @@ class Command(BaseCommand):
     help = "Starts the Checkout Gateway EDA worker to track Saga completion."
 
     def handle(self, *args, **kwargs):
-        redis_client = redis.Redis(host="127.0.0.1", port=6379, db=0, decode_responses=True)
-        connection = pika.BlockingConnection(pika.ConnectionParameters(host="127.0.0.1", port=5672))
+        redis_client = redis.Redis(host=REDIS_HOST, port=6379, db=0, decode_responses=True)
+        connection = pika.BlockingConnection(pika.ConnectionParameters(host=RABBITMQ_HOST, port=5672))
         channel = connection.channel()
 
         channel.exchange_declare(exchange="ecommerce_events", exchange_type="fanout", durable=True)
