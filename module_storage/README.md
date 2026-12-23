@@ -1,147 +1,75 @@
-# Stock Microservice (`module_storage`)
-
-Stock module, developed for the comparative benchmark between REST and EDA architectures (Final Thesis — MBA in Software Engineering, USP/Esalq).
-
+# Payment Microservice (module_payment)
+Line-by-line technical documentation for the financial billing microservice, built for the comparative benchmark between REST and EDA architectures (MBA in Software Engineering — USP/Esalq).
 ---
-
-## 1. Overview and Configuration (`config/`)
-
-* **`config/settings.py`**
-  * **`INSTALLED_APPS`**: Registers the local `'stock'` application to enable ORM mapping and custom management commands.
-  * **`DATABASES['default']`**: Configures the `django.db.backends.postgresql` connector, pointing exclusively to the isolated `db_storage` database at host `127.0.0.1` and port `5433` (container `postgres-storage`), ensuring compliance with the *Database-per-Service* pattern.
-
-* **`config/urls.py`**
-  * **`urlpatterns`**: Maps the `path("api/storage/", api.urls)` prefix, connecting the Django Ninja instance to the main Django router.
-
+## 1. Overview and Configuration (config/)
+* config/settings.py
+* ALLOWED_HOSTS = ["*"]: Enables internal container-to-container HTTP communication across isolated Docker networks.
+* INSTALLED_APPS: Registers the local 'billing' application to enable ORM mapping and custom management commands.
+* DATABASES['default']: Configures django.db.backends.postgresql using os.getenv (DB_NAME, DB_USER, DB_PASSWORD, DB_HOST, DB_PORT), defaulting to db_payment on 127.0.0.1:5434 (postgres-db_payment container) to enforce the Database-per-Service pattern.
+* config/urls.py
+* urlpatterns: Maps path("api/payment/", api.urls) to expose the synchronous Django Ninja router.
 ---
-
-## 2. Persistence Layer (`stock/models/`)
-
-The data layer has been modularized into a Python package to separate entity responsibilities.
-
-### `stock/models/__init__.py`
-
-* **Lines 1–2**: Imports `Product` and `StockReservation` from their internal submodules.
-* **Line 4 (`__all__`)**: Exposes both classes at the `stock.models` package level, allowing Django's `makemigrations` command to detect the models automatically.
-
-### `stock/models/product.py`
-
-* **`class Product(models.Model)`**: Represents the product catalog and the physical stock balance.
-  * `sku = models.CharField(max_length=50, unique=True, primary_key=True)`: Defines the product's SKU as a unique textual primary key.
-  * `name = models.CharField(max_length=150)`: Stores the product's name.
-  * `available_quantity = models.IntegerField(default=0)`: Stores the current available stock quantity.
-  * `def __str__(self)`: Returns a human-readable representation (`SKU - Qty: X`) for logging and debugging.
-
-### `stock/models/stock_reservation.py`
-
-* **`class StockReservation(models.Model)`**: An audit and state-management table required to implement logical rollbacks in the Saga Pattern.
-  * `STATUS_CHOICES`: Defines the two possible reservation states (`RESERVED` for active reservations and `COMPENSATED` for reversed reservations).
-  * `order_id = models.UUIDField(unique=True)`: Stores the unique identifier of the order originating from Checkout, preventing duplicate reservations for the same order.
-  * `product = models.ForeignKey(Product, on_delete=models.CASCADE)`: Links the reservation to its corresponding product.
-  * `quantity = models.IntegerField(default=1)`: Records the exact quantity reserved within the transaction.
-  * `status = models.CharField(...)`: Indicates whether the reservation is active or has been compensated.
-  * `created_at = models.DateTimeField(auto_now_add=True)`: Records the exact timestamp of the operation.
-
+## 2. Persistence Layer (billing/models/)
+### billing/models/__init__.py
+* Exports Payment in __all__ at the billing.models package level so Django's migration engine discovers the entity automatically.
+### billing/models/payment.py
+* class Payment(models.Model): Stores transaction records and ensures database-level idempotency per order.
+* STATUS_CHOICES / Constants (approved, declined): Defines the two terminal financial states (APPROVED and DECLINED).
+* order_id = models.UUIDField(unique=True, primary_key=True): Uses the distributed order UUID as the primary key, preventing duplicate charges for the same order.
+* amount = models.DecimalField(max_digits=10, decimal_places=2): Stores exact monetary values mapped to PostgreSQL NUMERIC, avoiding binary floating-point rounding errors.
+* status = models.CharField(...): Tracks whether the transaction succeeded or failed.
+* reason = models.CharField(max_length=255, blank=True, null=True): Stores failure details when a transaction is declined.
+* created_at = models.DateTimeField(auto_now_add=True): Records the exact transaction timestamp.
 ---
-
-## 3. Business Logic Layer (`stock/services.py`)
-
-Contains the core business logic, fully decoupled from HTTP protocols and messaging infrastructure.
-
-### `class OutOfStockError(Exception)`
-
-* A custom domain exception raised when the requested quantity exceeds the product's `available_quantity`.
-
-### `def reserve_stock_strict(order_id: UUID, sku: str, quantity: int = 1) -> bool`
-
-Executes an stock deduction while ensuring strong consistency under high concurrency (Chaos Engineering Scenario C):
-
-* **`with transaction.atomic():`**: Opens an ACID transaction in PostgreSQL. If any operation fails, all changes are rolled back.
-* **`product = Product.objects.select_for_update().get(sku=sku)`**: Executes a `SELECT ... FOR UPDATE` query against the database. This creates a pessimistic row-level lock, forcing concurrent requests for the same SKU to wait until the current transaction completes.
-* **`if product.available_quantity < quantity:`**: Checks the updated stock balance. If insufficient, raises `OutOfStockError`.
-* **`product.available_quantity -= quantity` / `product.save()`**: Deducts the requested quantity and persists the updated balance.
-* **`StockReservation.objects.create(...)`**: Creates the reservation record with `RESERVED` status and returns `True`.
-
-### `def compensate_stock_saga(order_id: UUID) -> bool`
-
-Executes the compensation action (logical rollback) when a subsequent step in the distributed workflow fails:
-
-* **`with transaction.atomic():`**: Ensures atomicity when restoring the stock balance.
-* **`reservation = StockReservation.objects.select_for_update().filter(order_id=order_id, status="RESERVED").first()`**: Searches for the active reservation while locking its row to prevent duplicate compensations. If no active reservation is found (or it has already been compensated), returns `False`.
-* **`product = Product.objects.select_for_update().get(...)`**: Locks the corresponding product, restores the reserved quantity (`+= reservation.quantity`), and saves the updated balance.
-* **`reservation.status = "COMPENSATED"` / `reservation.save()`**: Marks the reservation as compensated for auditing purposes and returns `True`.
-
+## 3. Business Logic & Chaos Injection Layer (billing/services.py)
+### class PaymentDeclinedError(Exception)
+* Domain exception raised when a payment is rejected due to invalid amounts or simulated chaos failures.
+### def process_payment_transaction(order_id: UUID, amount: Decimal, simulate_delay_ms: int = 0, force_decline: bool = False) -> Payment
+* Latency Chaos Injection (if simulate_delay_ms > 0:): Suspends execution via time.sleep(simulate_delay_ms / 1000.0) to emulate external gateway degradation (e.g., 2500ms delay for Chaos Scenario A).
+* Idempotency & Concurrency Lock (with transaction.atomic():):
+* existing = Payment.objects.select_for_update().filter(order_id=order_id).first(): Acquires a row-level lock to check if the order was already processed. If found, returns the existing Payment (or re-raises PaymentDeclinedError if previously declined) without creating duplicate records.
+* Approval Path (if not force_decline and amount > Decimal("0.00"):):
+* Creates and returns a Payment record with status=Payment.approved.
+* Decline Path:
+* Persists a Payment record with status=Payment.declined inside the atomic block so the transaction commits to PostgreSQL.
+* Raises PaymentDeclinedError(reason) outside the transaction.atomic() block so Django does not roll back the DECLINED audit record.
 ---
-
-## 4. Synchronous Entry Point — REST (`stock/api/`)
-
-### `stock/api/schemas.py`
-
-* **`class ReserveStockRequest(Schema)`**: A Pydantic contract that automatically validates the JSON received by the HTTP endpoint (`order_id: UUID`, `sku: str`, `quantity: int = 1`).
-* **`class StockResponse(Schema)`**: A Pydantic contract that standardizes the JSON response (`status: str`, `message: str`).
-
-### `stock/api/rest_api.py`
-
-* **`api = NinjaAPI(...)`**: Instantiates the high-performance API router and automatically generates OpenAPI/Swagger documentation.
-* **`@api.post("/reserve", response={200: StockResponse, 400: StockResponse})`**:
-  * **`def reserve_stock_endpoint(request: HttpRequest, payload: ReserveStockRequest)`**: Receives the validated payload and invokes `reserve_stock_strict`.
-  * **`return 200, ...`**: Returns a success response if the reservation is completed successfully.
-  * **`except Product.DoesNotExist:`**: Catches invalid SKUs and returns `HTTP 400` (`status: "ERROR"`).
-  * **`except OutOfStockError as e:`**: Catches insufficient stock errors and returns `HTTP 400` (`status: "OUT_OF_STOCK"`).
-
+## 4. Synchronous Entry Point — REST (billing/api/)
+### billing/api/schemas.py
+* class ProcessPaymentRequest(Schema): Pydantic input contract validating order_id: UUID, amount: Decimal, and optional chaos flags (simulate_delay_ms: int = 0, force_decline: bool = False).
+* class PaymentResponse(Schema): Pydantic output contract standardizing status: str and message: str.
+### billing/api/rest_api.py
+* @api.post("/pay", response={200: PaymentResponse, 402: PaymentResponse}):
+* def process_payment_endpoint(request: HttpRequest, payload: ProcessPaymentRequest): Invokes process_payment_transaction. Returns HTTP 200 on approval or catches PaymentDeclinedError to return HTTP 402 (Payment Required).
 ---
-
-## 5. Asynchronous Entry Point — EDA (`stock/management/commands/run_eda_worker.py`)
-
-### `def process_storage_event(payload: dict, redis_client, channel) -> str`
-
-The core event-processing function, decoupled from the network loop to enable isolated unit testing:
-
-* **Metadata Extraction**: Reads `event_id`, `event_type`, and the `data` dictionary from the JSON event.
-* **Atomic Idempotency Filter (`is_new_event = redis_client.set(event_id, "processando", nx=True, ex=600)`)**: Executes both the existence check (`NX`) and lock creation with a 600-second expiration (`EX`) in a single atomic operation on Redis. If the key already exists (`not is_new_event`), it prevents race conditions across concurrent workers and immediately returns `"DUPLICATE_IGNORED"` without querying PostgreSQL.
-* **Routing `if event_type == "PedidoCriado":`**:
-  * Converts `data["order_id"]` to `uuid.UUID` and calls `reserve_stock_strict`.
-  * Builds the `next_event` dictionary with `event_type: "EstoqueReservado"` and a new `event_id`.
-  * Publishes the event to RabbitMQ using `channel.basic_publish` on the `ecommerce_events` exchange with `properties=pika.BasicProperties(delivery_mode=2)` (ensuring the message is persistent on the broker).
-  * Updates the Redis status to `"completed"` and returns `"RESERVED_PUBLISHED"`.
-
-* **Routing `elif event_type == "CompensarEstoque":`**:
-  * Calls `compensate_stock_saga(order_id=order_uuid)` to reverse the reservation for an order whose payment has failed.
-  * Updates the Redis status to `"completed"` and returns `"COMPENSATED"`.
-
-* **Business Failure Handling (`except (Product.DoesNotExist, OutOfStockError) as e:`)**:
-  * Publishes a `FalhaReservaEstoque` event to notify the Saga orchestrator, marks the event as `"business_failure"` in Redis, and returns `"BUSINESS_FAILURE_PUBLISHED"`.
-
-* **Critical Failure Handling (`except Exception as e:`)**:
-  * Executes `redis_client.delete(event_id)` to remove the idempotency lock, allowing the message to be processed again after redelivery.
-
-### `class Command(BaseCommand)`
-
-* **`def handle(self, *args, **options)`**: CLI entry point executed through `python manage.py run_eda_worker`.
-  * Connects to Redis (`127.0.0.1:6379`) and RabbitMQ (`127.0.0.1:5672`).
-  * Declares the durable `ecommerce_events` exchange of type `fanout` and binds the durable `storage_queue` queue.
-  * **`channel.basic_qos(prefetch_count=1)`**: Ensures the worker processes one message at a time before fetching the next one.
-  * **`def callback(ch, method, properties, body)`**: Converts the message body from bytes to JSON, calls `process_storage_event`, and sends `ch.basic_ack` (manual message acknowledgment). In case of an unexpected error, it sends `ch.basic_nack(..., requeue=True)` to return the message to the queue.
-
+## 5. Asynchronous Entry Point — EDA (billing/management/commands/run_eda_worker.py)
+### def process_payment_event(payload: dict, redis_client, channel) -> str
+Core event processor decoupled from the Pika consumer loop for isolated unit testing:
+* Atomic Idempotency Filter (is_new_event = redis_client.set(event_id, "processing", nx=True, ex=600)): Atomically checks and locks the event_id in Redis for 600 seconds. Returns "DUPLICATE_IGNORED" if the event was already seen.
+* Event Routing (if event_type == "EstoqueReservado":):
+* Parses order_id, amount, and chaos flags from data and invokes process_payment_transaction.
+* On success, publishes PagamentoAprovado to the ecommerce_events exchange with delivery_mode=2, updates Redis status to "completed", and returns "PAYMENT_APPROVED_PUBLISHED".
+* Saga Rollback Trigger (except PaymentDeclinedError as e:):
+* Publishes a CompensarEstoque event containing the order_id to trigger compensating stock restoration in module_storage.
+* Updates Redis status to "declined_compensated" and returns "SAGA_COMPENSATION_PUBLISHED".
+* Critical Failure Recovery (except Exception as e:):
+* Deletes the event_id key from Redis (redis_client.delete(event_id)) and re-raises the exception so the broker can requeue the message.
+### class Command(BaseCommand)
+* CLI entry point (python manage.py run_eda_worker). Reads RABBITMQ_HOST and REDIS_HOST from environment variables, binds durable queue payment_queue to the ecommerce_events fanout exchange with prefetch_count=1, and manages manual basic_ack / basic_nack acknowledgments.
 ---
-
-## 6. Automated Test Suite (`inventory/tests/`)
-
-To execute all 8 automated tests (requires the `postgres-storage` container running):
-```bash
-python manage.py test
-```
-
-### `inventory/tests/test_rest_api.py` (`class StorageRestApiTests`)
-* **`setUp`**: Initializes the Django test `Client` and inserts product `NOTEBOOK-01` with `available_quantity=5` into the isolated test database.
-* **`test_reserve_stock_success`**: Sends a `POST` request for `2` units; asserts HTTP `200`, verifies inventory decrements to `3`, and confirms a `RESERVED` record with the exact `UUID` exists.
-* **`test_reserve_out_of_stock`**: Requests `10` units; asserts HTTP `400` (`OUT_OF_STOCK`) and ensures inventory remains unchanged at `5`.
-* **`test_reserve_product_not_found`**: Sends an unregistered SKU; asserts HTTP `400` (`ERROR`).
-
-### `inventory/tests/test_eda_worker.py` (`class StorageEdaWorkerTests`)
-* **`setUp`**: Inserts product `MOUSE-01` (balance `10`) and configures `MagicMock` instances for the RabbitMQ channel and Redis client (`mock_redis.set.return_value = True`).
-* **`test_eda_pedido_criado_success`**: Simulates receiving `PedidoCriado` for `3` units; asserts `"RESERVED_PUBLISHED"`, verifies inventory decrements to `7`, and confirms `basic_publish` is called once.
-* **`test_eda_idempotency_blocks_duplicate`**: Configures `mock_redis.set.return_value = False` (simulating an already existing key under the atomic `SET NX` lock); asserts `"DUPLICATE_IGNORED"`, ensuring inventory remains at `10` and no event is published.
-* **`test_eda_compensar_estoque_saga_rollback`**: Creates a prior reservation of `2` units (balance `8`) and dispatches `CompensarEstoque`; asserts `"COMPENSATED"`, verifies inventory returns to `10`, and confirms the reservation status updates to `COMPENSATED`.
-* **`test_eda_out_of_stock_publishes_failure_event`**: Simulates `PedidoCriado` requesting `50` units when only `10` are available; asserts `"BUSINESS_FAILURE_PUBLISHED"` and verifies that a `FalhaReservaEstoque` event is published to the broker.
-* **`test_eda_duplicate_compensation_does_not_inflate_stock`**: Dispatches two sequential `CompensarEstoque` events with distinct `event_id`s for the same `order_id`; ensures the inventory balance stops at `10` and is not inflated to `12`.
+## 6. Automated Test Suite (billing/tests/)
+To execute all 9 automated tests (requires postgres-db_payment container running), run python manage.py test:
+### billing/tests/test_rest_api.py (class PaymentRestApiTests)
+* test_payment_approved_success: Verifies HTTP 200 response and APPROVED record persistence for valid orders.
+* test_payment_declined_chaos: Verifies HTTP 402 response and DECLINED record persistence when force_decline=True.
+* test_payment_simulated_latency: Injects simulate_delay_ms=200 and asserts elapsed execution time is >= 200ms.
+* test_payment_invalid_amount_declined: Verifies HTTP 402 response and DECLINED record persistence when amount is negative ("-10.00").
+* test_payment_idempotency_same_order_id: Sends two identical POST requests with the same order_id; asserts both return HTTP 200 while only 1 row exists in PostgreSQL.
+### billing/tests/test_eda_worker.py (class PaymentEdaWorkerTests)
+* test_eda_reserved_stock_approves_payment: Simulates EstoqueReservado; asserts "PAYMENT_APPROVED_PUBLISHED", database persistence, and PagamentoAprovado publication.
+* test_eda_declined_triggers_saga_compensation: Simulates EstoqueReservado with force_decline=True; asserts "SAGA_COMPENSATION_PUBLISHED" and verifies CompensarEstoque is published with the target order_id.
+* test_eda_idempotency_blocks_duplicate: Simulates an existing Redis lock (set.return_value = False); asserts "DUPLICATE_IGNORED", zero database writes, and zero broker publications.
+* test_eda_critical_error_deletes_redis_lock_for_requeue: Simulates a malformed payload raising ValueError; asserts redis_client.delete(event_id) is called to prevent deadlocks on requeue.
+---
+## 7. Containerization & Environment Variables
+* Configured via os.getenv in config/settings.py and run_eda_worker.py (DB_HOST, DB_PORT, RABBITMQ_HOST, REDIS_HOST) to seamlessly switch between local execution (127.0.0.1) and isolated Docker networks (net_payment, net_checkout, net_eventos).
