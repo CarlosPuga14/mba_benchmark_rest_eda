@@ -1,0 +1,13 @@
+.venv/
+venv/
+.git/
+.gitignore
+.vscode/
+.idea/
+.DS_Store
+**/__pycache__/
+**/*.py[cod]
+**/*.sqlite3
+**/*.log
+load_tests/
+*.md
