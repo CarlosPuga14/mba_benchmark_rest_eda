@@ -80,7 +80,7 @@ class GatewayCheckoutEdaTests(TestCase):
         self.assertEqual(self.order.status, Order.FAILED_PAYMENT)
 
 
-    def saga_idempotency_ignores_duplicate_event(self):
+    def test_saga_idempotency_ignores_duplicate_event(self):
         """
         Should ignore duplicate events using an atomic Redis SET NX operation.
         """

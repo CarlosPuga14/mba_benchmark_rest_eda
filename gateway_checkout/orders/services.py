@@ -8,6 +8,7 @@ from .models import Order
 
 STORAGE_REST_URL = "http://127.0.0"
 PAYMENT_REST_URL = "http://127.0.0"
+NOTIFICATION_REST_URL = "http://127.0.0"
 REST_TIMEOUT_SECONDS = 2.0
 
 
@@ -60,7 +61,20 @@ def execute_synchronous_checkout(sku:str, quantity:int, amount:Decimal, simulate
         payment_resp = requests.post(PAYMENT_REST_URL, json=payload, timeout=REST_TIMEOUT_SECONDS)
 
         if payment_resp.status_code == 200:
-            order.status = order.COMPLETED
+            # calling notification
+            try: 
+                notifciation_payload = {
+                    "order_id": str(order.id),
+                    "notification_type": "ORDER_CONFIRMED",
+                    "message": "Order confirmed through synchronous checkout"
+                }
+                requests.post(NOTIFICATION_REST_URL, json=notifciation_payload, timeout=REST_TIMEOUT_SECONDS)
+
+            except requests.RequestException:
+                # failure in notification does not roll back an already paid purchase; processing continues
+                pass
+
+            order.status = Order.COMPLETED
             order.save()
 
             return order

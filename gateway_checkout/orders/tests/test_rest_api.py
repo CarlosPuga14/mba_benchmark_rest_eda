@@ -23,13 +23,13 @@ class GatewayCheckoutRestTests(TestCase):
         Should complete the synchronous checkout (HTTP 200) when both Inventory and Payment approve.
         """
         resp_200 = MagicMock(status_code=200)
-        mock_post.side_effect = [resp_200, resp_200]
+        mock_post.side_effect = [resp_200, resp_200, resp_200]
 
         response = self.client.post(self.sync_url, data=json.dumps(self.valid_payload), content_type="applicaiton/json")
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["status"], Order.COMPLETED)
-        self.assertEqual(mock_post.call_count, 2)
+        self.assertEqual(mock_post.call_count, 3)
 
 
     @patch("orders.services.requests.post")
@@ -131,3 +131,18 @@ class GatewayCheckoutRestTests(TestCase):
 
         published_body = json.loads(mock_channel.basic_publish.call_args.kwargs["body"])
         self.assertEqual(published_body["event_type"], "OrderCreated")
+
+
+    @patch("orders.services.requests.post")
+    def test_sync_checkout_completes_even_if_notification_fails(self, mock_post):
+        """ 
+        it must conclude the order even if notification service fails
+        """
+        resp200 = MagicMock(status_code = 200)
+        mock_post.side_effect = [resp200, resp200, requests.ConnectionError("Notification service down")]
+
+        response = self.client.post(self.sync_url, data=json.dumps(self.valid_payload), content_type="application/json")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["status"], Order.COMPLETED)
+        self.assertEqual(mock_post.call_count, 3)
